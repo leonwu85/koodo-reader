@@ -19,6 +19,10 @@ import { openExternalUrl } from "../../utils/common";
 import DatabaseService from "../../utils/storage/databaseService";
 declare var window: any;
 declare var global: any;
+
+// Prefetch threshold: start prefetching next page when progress reaches this percentage
+const PREFETCH_THRESHOLD = 0.7;
+
 class TextToSpeech extends React.Component<
   TextToSpeechProps,
   TextToSpeechState
@@ -27,6 +31,10 @@ class TextToSpeech extends React.Component<
   voices: any;
   customVoices: any;
   nativeVoices: any;
+  // New: Track next page content for prefetching
+  nextPageNodeList: string[];
+  isPrefetchingNextPage: boolean;
+  currentPageLength: number;
   constructor(props: TextToSpeechProps) {
     super(props);
     this.state = {
@@ -38,6 +46,10 @@ class TextToSpeech extends React.Component<
     this.voices = [];
     this.customVoices = [];
     this.nativeVoices = [];
+    // Initialize prefetch properties
+    this.nextPageNodeList = [];
+    this.isPrefetchingNextPage = false;
+    this.currentPageLength = 0;
   }
   async componentDidMount() {
     if ("speechSynthesis" in window) {
@@ -228,39 +240,131 @@ class TextToSpeech extends React.Component<
 
       this.nodeList = await this.handleGetText();
     }
+    
+    // Store current page length for prefetch trigger calculation
+    this.currentPageLength = this.nodeList.length;
+    
     return this.nodeList;
+  };
+  
+  // New: Prefetch next page content and start caching audio
+  handlePrefetchNextPage = async () => {
+    if (this.isPrefetchingNextPage || !this.state.isAudioOn) {
+      return;
+    }
+    
+    this.isPrefetchingNextPage = true;
+    
+    try {
+      // Store current position
+      const currentPosition = this.props.htmlBook.rendition.getPosition();
+      
+      // Temporarily navigate to next page to get content
+      if (
+        this.props.currentBook.format === "PDF" &&
+        ConfigService.getReaderConfig("isConvertPDF") !== "yes"
+      ) {
+        await this.props.htmlBook.rendition.goToChapterIndex(
+          parseInt(currentPosition.chapterDocIndex) +
+            (this.props.readerMode === "double" ? 2 : 1)
+        );
+      } else {
+        await this.props.htmlBook.rendition.next();
+      }
+      
+      // Small delay to ensure content is loaded
+      await sleep(100);
+      
+      // Get next page text
+      let nextNodeTextList = (await this.props.htmlBook.rendition.audioText()).filter(
+        (item: string) => item && item.trim()
+      );
+      
+      if (
+        this.props.currentBook.format !== "PDF" ||
+        ConfigService.getReaderConfig("isConvertPDF") === "yes"
+      ) {
+        let rawNodeList = nextNodeTextList.map((text) => {
+          return splitSentences(text);
+        });
+        nextNodeTextList = rawNodeList.flat();
+      }
+      
+      this.nextPageNodeList = nextNodeTextList;
+      
+      // Navigate back to current position
+      if (
+        this.props.currentBook.format === "PDF" &&
+        ConfigService.getReaderConfig("isConvertPDF") !== "yes"
+      ) {
+        await this.props.htmlBook.rendition.goToChapterIndex(
+          parseInt(currentPosition.chapterDocIndex)
+        );
+      } else {
+        await this.props.htmlBook.rendition.prev();
+      }
+      
+      // Start caching next page audio in background if we have content
+      if (this.nextPageNodeList.length > 0 && isElectron) {
+        let voiceIndex = parseInt(ConfigService.getReaderConfig("voiceIndex")) || 0;
+        let speed = parseFloat(ConfigService.getReaderConfig("voiceSpeed")) || 1;
+        
+        if (voiceIndex > this.nativeVoices.length - 1 && getAllVoices(this.props.plugins).length > 0) {
+          // Start caching next page sentences (they will be added to the queue)
+          const startIndex = TTSUtil.audioQueue.length;
+          TTSUtil.cacheAudioParallel(
+            this.nextPageNodeList,
+            voiceIndex - this.nativeVoices.length,
+            speed * 100 - 100,
+            this.props.plugins,
+            startIndex
+          );
+        }
+      }
+    } catch (err) {
+      console.error("Prefetch next page error:", err);
+    }
+    
+    this.isPrefetchingNextPage = false;
+  };
+  
+  // Check if we should trigger prefetch based on current progress
+  shouldTriggerPrefetch = (currentIndex: number): boolean => {
+    if (this.currentPageLength === 0) return false;
+    const progress = currentIndex / this.currentPageLength;
+    return progress >= PREFETCH_THRESHOLD && !this.isPrefetchingNextPage && this.nextPageNodeList.length === 0;
   };
   async handleCustomRead() {
     let voiceIndex = parseInt(ConfigService.getReaderConfig("voiceIndex")) || 0;
     let speed = parseFloat(ConfigService.getReaderConfig("voiceSpeed")) || 1;
     TTSUtil.setAudioPaths();
-    await TTSUtil.cacheAudio(
-      [this.nodeList[0]],
+    
+    // Reset prefetch state for new page
+    this.nextPageNodeList = [];
+    this.isPrefetchingNextPage = false;
+    
+    // Start parallel caching of all sentences immediately
+    // The new cacheAudioParallel will handle concurrent requests efficiently
+    TTSUtil.cacheAudioParallel(
+      this.nodeList,
       voiceIndex - this.nativeVoices.length,
       speed * 100 - 100,
-      this.props.plugins
+      this.props.plugins,
+      0
     );
-
-    setTimeout(async () => {
-      await TTSUtil.cacheAudio(
-        this.nodeList.slice(1),
-        voiceIndex - this.nativeVoices.length,
-        speed * 100 - 100,
-        this.props.plugins
-      );
-    }, 1);
 
     for (let index = 0; index < this.nodeList.length; index++) {
       let currentText = this.nodeList[index];
       let style = "background: #f3a6a68c;";
       this.props.htmlBook.rendition.highlightAudioNode(currentText, style);
 
-      if (index > TTSUtil.getAudioPaths().length - 1) {
-        while (true) {
-          if (index < TTSUtil.getAudioPaths().length - 1) break;
-          await new Promise((resolve) => setTimeout(resolve, 500));
-        }
+      // Trigger prefetch when we reach the threshold
+      if (this.shouldTriggerPrefetch(index)) {
+        this.handlePrefetchNextPage();
       }
+
+      // The new readAloud method will wait for audio using event-driven approach
+      // No more setTimeout polling needed
       let res = await this.handleSpeech(
         index,
         parseInt(ConfigService.getReaderConfig("voiceIndex")) || 0,
@@ -293,6 +397,14 @@ class TextToSpeech extends React.Component<
           );
         } else {
           await this.props.htmlBook.rendition.next();
+        }
+        
+        // If we have prefetched content, use it for the next page
+        if (this.nextPageNodeList.length > 0) {
+          this.nodeList = this.nextPageNodeList;
+          this.nextPageNodeList = [];
+          this.currentPageLength = this.nodeList.length;
+          // Audio is already being cached by the prefetch, continue playing
         }
       }
       if (res === "end") {

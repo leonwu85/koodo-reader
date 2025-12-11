@@ -4,14 +4,108 @@ import { getAllVoices } from "../common";
 import toast from "react-hot-toast";
 import { ConfigService } from "../../assets/lib/kookit-extra-browser.min";
 
+// Audio cache item interface
+interface AudioCacheItem {
+  index: number;
+  text: string;
+  audioPath: string | null;
+  status: "pending" | "caching" | "cached" | "error";
+  retryCount: number;
+}
+
+// Event emitter for audio cache status
+type CacheEventCallback = (index: number, status: string) => void;
+
 class TTSUtil {
   static player: any;
   static currentAudioPath: string = "";
   static audioPaths: string[] = [];
   static isPaused: boolean = false;
+  
+  // New: Audio queue management
+  static audioQueue: AudioCacheItem[] = [];
+  static cacheEventCallbacks: CacheEventCallback[] = [];
+  static currentPlayIndex: number = 0;
+  static isCaching: boolean = false;
+  static isBatchProcessing: boolean = false; // Lock to prevent concurrent processBatch
+  
+  // Configuration
+  static readonly MAX_CONCURRENT_CACHE = 3; // Maximum parallel cache requests
+  static readonly MIN_BUFFER_SIZE = 5; // Minimum sentences to buffer ahead
+  static readonly MAX_BUFFER_SIZE = 10; // Maximum sentences to cache ahead (prevent over-caching)
+  static readonly MAX_RETRY_COUNT = 3; // Maximum retry attempts
+  static readonly RETRY_DELAY_BASE = 500; // Base delay for exponential backoff (ms)
+  
+  // Register callback for cache events
+  static onCacheEvent(callback: CacheEventCallback) {
+    this.cacheEventCallbacks.push(callback);
+  }
+  
+  // Remove callback
+  static offCacheEvent(callback: CacheEventCallback) {
+    this.cacheEventCallbacks = this.cacheEventCallbacks.filter(cb => cb !== callback);
+  }
+  
+  // Emit cache event
+  static emitCacheEvent(index: number, status: string) {
+    this.cacheEventCallbacks.forEach(cb => cb(index, status));
+  }
+  
+  // Check if audio at index is ready
+  static isAudioReady(index: number): boolean {
+    const item = this.audioQueue[index];
+    return item && item.status === "cached" && item.audioPath !== null;
+  }
+  
+  // Wait for audio to be ready with timeout
+  static async waitForAudio(index: number, timeout: number = 30000): Promise<boolean> {
+    const startTime = Date.now();
+    
+    while (Date.now() - startTime < timeout) {
+      if (this.isAudioReady(index)) {
+        return true;
+      }
+      
+      const item = this.audioQueue[index];
+      if (item && item.status === "error" && item.retryCount >= this.MAX_RETRY_COUNT) {
+        return false; // Permanently failed
+      }
+      
+      // Use event-driven waiting instead of polling
+      await new Promise<void>((resolve) => {
+        const checkCallback = (idx: number, status: string) => {
+          if (idx === index && (status === "cached" || status === "error")) {
+            this.offCacheEvent(checkCallback);
+            resolve();
+          }
+        };
+        this.onCacheEvent(checkCallback);
+        
+        // Fallback timeout to prevent hanging
+        setTimeout(() => {
+          this.offCacheEvent(checkCallback);
+          resolve();
+        }, 100);
+      });
+    }
+    
+    return this.isAudioReady(index);
+  }
+
   static async readAloud(currentIndex: number) {
     return new Promise<string>(async (resolve) => {
-      let audioPath = this.audioPaths[currentIndex];
+      // Update current play index for prefetch logic
+      this.currentPlayIndex = currentIndex;
+      
+      // Wait for audio to be ready
+      const isReady = await this.waitForAudio(currentIndex);
+      
+      if (!isReady) {
+        resolve("loaderror");
+        return;
+      }
+      
+      let audioPath = this.audioQueue[currentIndex]?.audioPath || this.audioPaths[currentIndex];
       if (!audioPath) {
         resolve("loaderror");
         return;
@@ -21,11 +115,10 @@ class TTSUtil {
       if (audioPath && !audioPath.startsWith("http") && !audioPath.startsWith("file://")) {
         audioSrc = "file://" + audioPath;
       }
-      console.info("TTSUtil.readAloud playing:", audioSrc);
       var sound = new Howl({
         src: [audioSrc],
         onloaderror: (id, err) => {
-          console.error("TTSUtil.readAloud load error:", err, "path:", audioSrc);
+          console.error("TTSUtil load error:", err);
           resolve("loaderror");
         },
         onload: async () => {
@@ -34,34 +127,43 @@ class TTSUtil {
         },
       });
       this.player = sound;
+      
+      // Trigger prefetch for upcoming sentences
+      this.triggerPrefetch();
     });
   }
-  static async cacheAudio(
-    nodeList: string[],
-    voiceIndex: number,
-    speed: number,
-    plugins: PluginModel[]
-  ) {
-    this.isPaused = false;
-    let voiceList = getAllVoices(plugins);
-    if (voiceIndex >= voiceList.length) {
-      voiceIndex = 0;
-    }
-    let voice = voiceList[voiceIndex];
-    if (!voice || !voice.plugin) {
-      return;
-    }
-    let plugin = plugins.find((item) => item.key === voice.plugin);
-    if (!plugin) {
-      return;
-    }
-    for (let index = 0; index < nodeList.length; index++) {
-      if (this.isPaused) {
-        break;
+  
+  // Trigger prefetch of upcoming audio
+  static triggerPrefetch() {
+    if (this.isPaused || !this.isCaching) return;
+    
+    const prefetchEnd = Math.min(
+      this.currentPlayIndex + this.MIN_BUFFER_SIZE,
+      this.audioQueue.length
+    );
+    
+    for (let i = this.currentPlayIndex; i < prefetchEnd; i++) {
+      const item = this.audioQueue[i];
+      if (item && item.status === "pending") {
+        // Will be picked up by the caching loop
       }
-      const nodeText = nodeList[index];
+    }
+  }
+  
+  // Generate single audio with retry logic
+  static async generateSingleAudio(
+    item: AudioCacheItem,
+    plugin: any,
+    voice: any,
+    speed: number
+  ): Promise<string | null> {
+    const maxRetries = this.MAX_RETRY_COUNT;
+    
+    for (let attempt = 0; attempt < maxRetries; attempt++) {
+      if (this.isPaused) return null;
+      
       try {
-        let processedText = nodeText
+        let processedText = item.text
           .replace(/\s\s/g, "")
           .replace(/\r/g, "")
           .replace(/\n/g, "")
@@ -83,34 +185,163 @@ class TTSUtil {
             plugin: plugin,
             config: voice.config,
           });
+        
         if (audioPath) {
-          this.audioPaths.push(audioPath);
+          return audioPath;
         }
       } catch (err) {
-        console.error("generate-tts error:", err);
-        const errMsg = (err && err.message) || String(err);
-        try {
-          // include plugin/region/voice context if available
-          const pluginKey = plugin && plugin.key ? plugin.key : "unknown";
-          const region = (voice && voice.config && (voice.config.region || voice.config.region === "") && voice.config.region) || (voice && voice.config && voice.config.region) || "";
-          const voiceName = (voice && (voice.name || voice.displayName || voice.display)) || "";
-          toast.error("TTS failed: " + errMsg + (pluginKey ? ` (plugin=${pluginKey}` : "") + (region ? ` region=${region}` : "") + (voiceName ? ` voice=${voiceName})` : ")"));
-        } catch (e) {
-          console.error("toast error", e);
+        item.retryCount = attempt + 1;
+        
+        if (attempt < maxRetries - 1) {
+          // Exponential backoff delay before retry
+          const delay = this.RETRY_DELAY_BASE * Math.pow(2, attempt);
+          await new Promise(resolve => setTimeout(resolve, delay));
+        } else {
+          // Final attempt failed
+          const errMsg = (err && (err as any).message) || String(err);
+          console.error(`TTS failed after ${maxRetries} attempts:`, errMsg);
+          toast.error(`TTS failed: ${errMsg}`);
         }
-        // Stop further generation and mark paused
-        this.isPaused = true;
-        break;
       }
     }
+    
+    return null;
   }
+  
+  // Parallel audio caching with controlled concurrency
+  static async cacheAudioParallel(
+    nodeList: string[],
+    voiceIndex: number,
+    speed: number,
+    plugins: PluginModel[],
+    startIndex: number = 0
+  ) {
+    this.isPaused = false;
+    this.isCaching = true;
+    
+    let voiceList = getAllVoices(plugins);
+    if (voiceIndex >= voiceList.length) {
+      voiceIndex = 0;
+    }
+    let voice = voiceList[voiceIndex];
+    if (!voice || !voice.plugin) {
+      return;
+    }
+    let plugin = plugins.find((item) => item.key === voice.plugin);
+    if (!plugin) {
+      return;
+    }
+    
+    // Initialize audio queue for new sentences
+    for (let i = 0; i < nodeList.length; i++) {
+      const queueIndex = startIndex + i;
+      if (!this.audioQueue[queueIndex]) {
+        this.audioQueue[queueIndex] = {
+          index: queueIndex,
+          text: nodeList[i],
+          audioPath: null,
+          status: "pending",
+          retryCount: 0,
+        };
+      }
+    }
+    
+    // Process items with controlled concurrency
+    const processBatch = async () => {
+      // Prevent concurrent processBatch calls
+      if (this.isBatchProcessing) {
+        return;
+      }
+      this.isBatchProcessing = true;
+      
+      try {
+        while (!this.isPaused) {
+          // Only cache items within MAX_BUFFER_SIZE ahead of current play position
+          const maxCacheIndex = this.currentPlayIndex + this.MAX_BUFFER_SIZE;
+          
+          // Find pending items, prioritizing those closer to current play position
+          // Only cache items that are ahead of current position and within buffer limit
+          const pendingItems = this.audioQueue
+            .filter(item => item && item.status === "pending" && 
+                    item.index >= this.currentPlayIndex && 
+                    item.index < maxCacheIndex)
+            .sort((a, b) => {
+              // Prioritize items closer to current play position
+              const distA = Math.abs(a.index - this.currentPlayIndex);
+              const distB = Math.abs(b.index - this.currentPlayIndex);
+              return distA - distB;
+            })
+            .slice(0, this.MAX_CONCURRENT_CACHE);
+          
+          if (pendingItems.length === 0) {
+            // Check if there are still pending items beyond the buffer
+            // If so, wait and check again when play position advances
+            const hasPendingAhead = this.audioQueue.some(
+              item => item && item.status === "pending" && item.index >= maxCacheIndex
+            );
+            if (hasPendingAhead) {
+              // Wait a bit and check again - play position may have advanced
+              await new Promise(resolve => setTimeout(resolve, 200));
+              continue;
+            }
+            break;
+          }
+          
+          // Mark items as caching
+          pendingItems.forEach(item => {
+            item.status = "caching";
+          });
+          
+          // Process in parallel
+          const promises = pendingItems.map(async (item) => {
+            const audioPath = await this.generateSingleAudio(item, plugin, voice, speed);
+            
+            if (audioPath) {
+              item.audioPath = audioPath;
+              item.status = "cached";
+              // Also update legacy audioPaths array for compatibility
+              this.audioPaths[item.index] = audioPath;
+            } else {
+              item.status = "error";
+            }
+            
+            this.emitCacheEvent(item.index, item.status);
+          });
+          
+          await Promise.all(promises);
+        }
+      } finally {
+        this.isBatchProcessing = false;
+      }
+    };
+    
+    await processBatch();
+    this.isCaching = false;
+  }
+  
+  // Legacy cacheAudio method for backward compatibility
+  static async cacheAudio(
+    nodeList: string[],
+    voiceIndex: number,
+    speed: number,
+    plugins: PluginModel[]
+  ) {
+    // Use the new parallel caching method
+    await this.cacheAudioParallel(nodeList, voiceIndex, speed, plugins, this.audioQueue.length);
+  }
+  
   static async pauseAudio() {
     if (this.player && this.player.stop) {
       this.player.stop();
       this.isPaused = true;
+      this.isCaching = false;
+      this.isBatchProcessing = false;
       setTimeout(() => {
         window.require("electron").ipcRenderer.invoke("clear-tts");
         this.audioPaths = [];
+        this.audioQueue = [];
+        this.currentPlayIndex = 0;
+        this.cacheEventCallbacks = [];
       }, 1000);
     }
   }
@@ -119,6 +350,9 @@ class TTSUtil {
   }
   static setAudioPaths() {
     this.audioPaths = [];
+    this.audioQueue = [];
+    this.currentPlayIndex = 0;
+    this.isBatchProcessing = false;
   }
   static getPlayer() {
     return this.player;
@@ -126,6 +360,18 @@ class TTSUtil {
   static getVoiceList(plugins: PluginModel[]) {
     let voices = getAllVoices(plugins);
     return [...voices, { name: "Add new voice", url: "", type: "" }];
+  }
+  
+  // Get queue status for debugging
+  static getQueueStatus() {
+    return {
+      total: this.audioQueue.length,
+      cached: this.audioQueue.filter(i => i?.status === "cached").length,
+      caching: this.audioQueue.filter(i => i?.status === "caching").length,
+      pending: this.audioQueue.filter(i => i?.status === "pending").length,
+      error: this.audioQueue.filter(i => i?.status === "error").length,
+      currentPlayIndex: this.currentPlayIndex,
+    };
   }
   /**
    * Filter special symbols and emojis from text, preserving punctuation marks

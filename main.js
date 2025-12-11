@@ -396,28 +396,20 @@ const createMainWin = () => {
     if (!config.tokenKey && plugin && plugin.config && plugin.config.tokenKey) {
       config.tokenKey = plugin.config.tokenKey;
     }
-    try { console.info('generate-tts config after enrichment:', { pluginKey: plugin && plugin.key, region: config.region, voiceName: config.voiceName || config.voice, tokenKey: config.tokenKey }); } catch (e) {}
-    
     // For azure-tts-custom or official-azure-tts-plugin, use the global azure functions directly
     // This ensures consistent behavior and proper token handling
     if (plugin && (plugin.key === 'azure-tts-custom' || plugin.key === 'official-azure-tts-plugin')) {
       try {
-        console.info('generate-tts using global.azureGetAudioPath for', plugin.key);
         const audioPath = await global.azureGetAudioPath(text, speed, dirPath, config);
-        console.info('generate-tts azureGetAudioPath returned:', audioPath);
         return audioPath;
       } catch (err) {
-        console.error('generate-tts azureGetAudioPath error:', err);
+        console.error('generate-tts error:', err.message || err);
         throw err;
       }
     }
     
     let voiceFunc = plugin.script || "";
     try {
-      // log plugin/request context
-      try {
-        console.info('generate-tts invoked', { pluginKey: plugin && plugin.key, region: config.region, voiceName: config.voiceName || config.voice, textLen: (text || '').length });
-      } catch(e) {}
       // sanitize plugin script string, replace ${config.region} placeholders with actual region
       let regionToReplace = (config && config.region) || "";
       if (regionToReplace && typeof regionToReplace === 'string') {
@@ -429,11 +421,8 @@ const createMainWin = () => {
       // eslint-disable-next-line no-eval
       eval(scriptToEval);
     } catch (err) {
-      console.error('Error eval plugin script in generate-tts:', err);
+      console.error('generate-tts eval error:', err.message || err);
     }
-    try {
-      console.info('generate-tts executing getAudioPath', plugin && plugin.key, config && config.region, config && config.voiceName);
-    } catch (e) {}
     return global.getAudioPath(text, speed, dirPath, config);
 
   });
@@ -656,7 +645,6 @@ const createMainWin = () => {
       if (!apiKey) return [];
       const https = require("https");
       const url = `${region}.tts.speech.microsoft.com`;
-      console.log(`azureGetTTSVoices: region=${region} host=${url}`);
       const options = {
         hostname: url,
         path: "/cognitiveservices/voices/list",
@@ -793,13 +781,6 @@ const createMainWin = () => {
           "User-Agent": "Koodo-Reader",
         },
       };
-      // Debug log: region, voiceName, and SSML snippet (truncated)
-      try {
-        console.info(`azureGetAudioPath request: region=${region}, requestedVoice=${voiceName}, usingVoice=${finalVoiceName}, sampleText=${escapedText.slice(0, 128)}`);
-        console.debug('azureGetAudioPath request headers:', options.headers);
-      } catch (e) {
-        console.error('azureGetAudioPath logging failed', e);
-      }
       const filename = `azure-tts-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.mp3`;
       const filepath = require("path").join(ttsDir, filename);
 
@@ -807,7 +788,6 @@ const createMainWin = () => {
       const doTTSRequest = (voiceToUse) => {
         return new Promise((resolve, reject) => {
           const ssmlForVoice = `<speak version=\"1.0\" xml:lang=\"${targetVoiceLocale || 'zh-CN'}\"><voice name=\"${voiceToUse}\"><prosody rate=\"${rate}\">${escapedText}</prosody></voice></speak>`;
-          console.info('azureGetAudioPath SSML:', ssmlForVoice);
           const req = https.request(options, (res) => {
             if (res.statusCode !== 200) {
               // For error responses, collect data as string
@@ -828,19 +808,11 @@ const createMainWin = () => {
               return;
             }
             // For success, pipe binary audio data directly to file
-            console.info('azureGetAudioPath response status:', res.statusCode, 'writing to:', filepath);
             const fs = require("fs");
             const fileStream = fs.createWriteStream(filepath, { flags: "w" });
             res.pipe(fileStream);
             fileStream.on("finish", () => {
               fileStream.close();
-              // Check file size
-              try {
-                const stats = fs.statSync(filepath);
-                console.info('azureGetAudioPath file written successfully, size:', stats.size, 'bytes, path:', filepath);
-              } catch (e) {
-                console.error('azureGetAudioPath stat error:', e);
-              }
               resolve(filepath);
             });
             fileStream.on("error", (err) => {
@@ -862,8 +834,6 @@ const createMainWin = () => {
       let triedFallback = false;
       const fallbackVoice = (availableVoices && availableVoices.length > 0) ? (availableVoices[0].ShortName || availableVoices[0].Name || availableVoices[0].name || availableVoices[0].voiceName) : null;
       try {
-        // debug log
-        console.info(`azureGetAudioPath using voice ${finalVoiceName}, locale ${targetVoiceLocale}`);
         let result = await doTTSRequest(finalVoiceName);
         return result;
       } catch (errInfo) {
