@@ -572,6 +572,8 @@
   "Disable screen blanking": "阻止电脑进入休眠模式",
   "When Koodo is running, your computer won't enter sleep mode": "Koodo运行时，电脑不会进入休眠模式",
   "Prevent accidental trigger": "开启防误触模式",
+  "Filter special characters in TTS": "听书时过滤特殊符号",
+  "Skip special symbols and emojis when reading aloud, punctuation marks are preserved": "朗读时跳过特殊符号和表情符号，标点符号会保留",
   "Import books as link": "以引用的方式导入图书",
   "With the integration of popular cloud storage services, WebDAV, FTP, SFTP, SMB, Docker, and object storage, all your data remains securely in your control": "与流行的网盘、WebDAV、FTP、SFTP、SMB、 Docker 和对象存储集成，所有数据都由您掌控",
   "Please turn off import books as link first": "请关闭以引用的方式导入图书",

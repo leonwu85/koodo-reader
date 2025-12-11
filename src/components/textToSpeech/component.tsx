@@ -65,6 +65,44 @@ class TextToSpeech extends React.Component<
       });
     };
     this.nativeVoices = await setSpeech();
+    
+    // Pre-load plugin voice lists on mount for faster TTS startup
+    if (isElectron && this.props.plugins) {
+      try {
+        const { ipcRenderer } = window.require("electron");
+        for (let plugin of this.props.plugins.filter((p) => p.type === "voice")) {
+          if (!plugin.voiceList || (Array.isArray(plugin.voiceList) && plugin.voiceList.length === 0)) {
+            const configParam: any = plugin.config || {};
+            configParam.pluginKey = plugin.key;
+            let voiceList = [];
+            try {
+              voiceList = await ipcRenderer.invoke("get-tts-voices", plugin, configParam);
+            } catch (err) {
+              console.error("pre-fetch plugin voices failed for plugin", plugin.key, err);
+            }
+            if (voiceList && voiceList.length > 0) {
+              (plugin as any).voiceList = voiceList;
+            }
+          }
+        }
+        // Update custom voices
+        this.customVoices = TTSUtil.getVoiceList(this.props.plugins);
+        this.voices = [...this.nativeVoices, ...this.customVoices];
+      } catch (err) {
+        console.error("pre-fetch voices error:", err);
+      }
+    }
+  }
+  componentDidUpdate(prevProps: TextToSpeechProps) {
+    if (prevProps.plugins !== this.props.plugins) {
+      // refresh custom voices
+      this.customVoices = TTSUtil.getVoiceList(this.props.plugins);
+      if (this.state.isAudioOn) {
+        this.voices = [...this.nativeVoices, ...this.customVoices];
+        // trigger re-render to update dropdown
+        this.setState({});
+      }
+    }
   }
   handleChangeAudio = () => {
     this.setState({ isAddNew: false });
@@ -77,6 +115,54 @@ class TextToSpeech extends React.Component<
       if (isElectron) {
         this.customVoices = TTSUtil.getVoiceList(this.props.plugins);
         this.voices = [...this.nativeVoices, ...this.customVoices];
+        
+        // Check if any plugin needs voice list fetch
+        const pluginsNeedingFetch = this.props.plugins.filter(
+          (p) => p.type === "voice" && (!p.voiceList || (Array.isArray(p.voiceList) && p.voiceList.length === 0))
+        );
+        
+        if (pluginsNeedingFetch.length > 0) {
+          // Need to fetch voices first, then start speech
+          (async () => {
+            try {
+              const { ipcRenderer } = window.require("electron");
+              for (let plugin of pluginsNeedingFetch) {
+                const configParam: any = plugin.config || {};
+                configParam.pluginKey = plugin.key;
+                let voiceList = [];
+                try {
+                  voiceList = await ipcRenderer.invoke("get-tts-voices", plugin, configParam);
+                } catch (err) {
+                  console.error("fetch plugin voices failed for plugin", plugin.key, err);
+                }
+                if (voiceList && voiceList.length > 0) {
+                  (plugin as any).voiceList = voiceList;
+                }
+              }
+              // rebuild customVoices after fetching
+              this.customVoices = TTSUtil.getVoiceList(this.props.plugins);
+              this.voices = [...this.nativeVoices, ...this.customVoices];
+              // force update UI
+              this.setState({});
+              
+              // Now start speech with correct voice list
+              if (
+                this.voices.length === 0 &&
+                getAllVoices(this.props.plugins).length === 0
+              ) {
+                this.setState({ isAddNew: true });
+                return;
+              }
+              this.handleStartSpeech();
+            } catch (err) {
+              console.error(err);
+            }
+          })();
+          // Don't start speech yet - wait for async fetch to complete
+          return;
+        }
+        
+        // Voices already loaded, can start immediately
       } else {
         this.voices = this.nativeVoices;
       }
@@ -388,18 +474,36 @@ class TextToSpeech extends React.Component<
                   name=""
                   className="lang-setting-dropdown"
                   id="text-speech-voice"
-                  onChange={(event) => {
-                    if (event.target.value === this.voices.length - 1 + "") {
+                  value={
+                    parseInt(
+                      ConfigService.getReaderConfig("voiceIndex") || "0"
+                    ) + ""
+                  }
+                  onChange={async (event) => {
+                    const newValue = event.target.value;
+                    if (newValue === this.voices.length - 1 + "") {
                       window.speechSynthesis && window.speechSynthesis.cancel();
-                      TTSUtil.pauseAudio();
+                      await TTSUtil.pauseAudio();
                       this.setState({ isAddNew: true, isAudioOn: false });
                     } else {
-                      ConfigService.setReaderConfig(
-                        "voiceIndex",
-                        event.target.value
-                      );
-
-                      toast(this.props.t("Take effect at next startup"));
+                      ConfigService.setReaderConfig("voiceIndex", newValue);
+                      // Rebuild voices in case voice lists changed
+                      this.customVoices = TTSUtil.getVoiceList(this.props.plugins);
+                      this.voices = [...this.nativeVoices, ...this.customVoices];
+                      // Force UI update
+                      this.setState({});
+                      // If audio is playing, restart it with the selected voice
+                      if (this.state.isAudioOn) {
+                        window.speechSynthesis && window.speechSynthesis.cancel();
+                        await TTSUtil.pauseAudio();
+                        this.setState({ isAudioOn: false }, async () => {
+                          await sleep(150);
+                          // start over with the new voice
+                          this.handleStartSpeech();
+                        });
+                      } else {
+                        toast(this.props.t("Take effect immediately"));
+                      }
                     }
                   }}
                 >
@@ -409,14 +513,8 @@ class TextToSpeech extends React.Component<
                         value={index}
                         key={item.name}
                         className="lang-setting-option"
-                        selected={
-                          index ===
-                          parseInt(
-                            ConfigService.getReaderConfig("voiceIndex") || "0"
-                          )
-                        }
                       >
-                        {this.props.t(item.displayName || item.name)}
+                        {this.props.t(item.displayName || item.display || item.name)}
                       </option>
                     );
                   })}

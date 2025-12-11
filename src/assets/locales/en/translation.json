@@ -391,6 +391,8 @@
   "Disable screen blanking": "Disable screen blanking",
   "When Koodo is running, your computer won't enter sleep mode": "When Koodo is running, your computer won't enter sleep mode",
   "Prevent accidental trigger": "Prevent accidental trigger",
+  "Filter special characters in TTS": "Filter special characters in TTS",
+  "Skip special symbols and emojis when reading aloud, punctuation marks are preserved": "Skip special symbols and emojis when reading aloud, punctuation marks are preserved",
   "Import books as link": "Import books as link",
   "Close main window while reading": "Close main window while reading",
   "Merge reader into Word": "Merge reader into Word",

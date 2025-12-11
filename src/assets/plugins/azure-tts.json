@@ -1,0 +1,16 @@
+{
+  "identifier": "official-azure-tts-plugin",
+  "type": "voice",
+  "displayName": "Official Azure TTS",
+  "icon": "speaker",
+  "version": "1.0.0",
+  "autoValue": "",
+  "config": {
+    "region": "eastus",
+    "tokenKey": ""
+  },
+  "langList": [],
+  "voiceList": [],
+  "scriptSHA256": "",
+  "script": "global.getTTSVoice = async function(config) { return await global.azureGetTTSVoices(config); }; global.getAudioPath = async function(text, speed, dirPath, config) { return await global.azureGetAudioPath(text, speed, dirPath, config); };"
+}

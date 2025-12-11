@@ -50,4 +50,12 @@ export interface SettingInfoState {
   driveConfig: any;
   loginConfig: any;
   settingLogin: string;
+  configureVisible?: boolean;
+  configurePlugin?: any;
+  configureRegion?: string;
+  configureVoiceName?: string;
+  configureApiKey?: string;
+  configureVoiceList?: any[];
+  showOnlyChineseVoices?: boolean;
+  apiKeySaved?: boolean;
 }

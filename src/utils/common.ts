@@ -165,13 +165,24 @@ export const getStorageLocation = () => {
 };
 export const getAllVoices = (pluginList: Plugin[]) => {
   let voiceList: any[] = [];
-  for (
-    let index = 0;
-    index < pluginList.filter((item) => item.type === "voice").length;
-    index++
-  ) {
-    const plugin = pluginList.filter((item) => item.type === "voice")[index];
-    voiceList.push(...(plugin.voiceList as any[]));
+  const voicePlugins = pluginList.filter((item) => item.type === "voice");
+  for (let index = 0; index < voicePlugins.length; index++) {
+    const plugin = voicePlugins[index];
+    const pluginVoiceList = (plugin.voiceList as any[]) || [];
+    for (let vIndex = 0; vIndex < pluginVoiceList.length; vIndex++) {
+      const v = (pluginVoiceList[vIndex] || {});
+      // normalize display fields and ensure plugin/config are present
+      const displayValue = v.displayName || v.display || v.name || "";
+      const voiceObj = {
+        ...v,
+        name: v.name || v.name,
+        displayName: v.displayName || v.display || displayValue,
+        display: v.display || v.displayName || displayValue,
+        plugin: plugin.key,
+        config: plugin.config || {},
+      };
+      voiceList.push(voiceObj);
+    }
   }
   return voiceList;
 };

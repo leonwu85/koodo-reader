@@ -385,11 +385,102 @@ const createMainWin = () => {
   });
   ipcMain.handle("generate-tts", async (event, voiceConfig) => {
     let { text, speed, plugin, config } = voiceConfig;
-    let voiceFunc = plugin.script
-    // eslint-disable-next-line no-eval
-    eval(voiceFunc);
+    // inject pluginKey into config so the plugin can fetch token securely
+    if (!config) config = {};
+    config.pluginKey = plugin.key;
+    // ensure region is passed through (use plugin.config if renderer didn't provide it)
+    if ((!config.region || typeof config.region !== 'string' || config.region.trim() === '') && plugin && plugin.config && plugin.config.region) {
+      config.region = plugin.config.region;
+    }
+    // ensure tokenKey is passed through from plugin.config
+    if (!config.tokenKey && plugin && plugin.config && plugin.config.tokenKey) {
+      config.tokenKey = plugin.config.tokenKey;
+    }
+    try { console.info('generate-tts config after enrichment:', { pluginKey: plugin && plugin.key, region: config.region, voiceName: config.voiceName || config.voice, tokenKey: config.tokenKey }); } catch (e) {}
+    
+    // For azure-tts-custom or official-azure-tts-plugin, use the global azure functions directly
+    // This ensures consistent behavior and proper token handling
+    if (plugin && (plugin.key === 'azure-tts-custom' || plugin.key === 'official-azure-tts-plugin')) {
+      try {
+        console.info('generate-tts using global.azureGetAudioPath for', plugin.key);
+        const audioPath = await global.azureGetAudioPath(text, speed, dirPath, config);
+        console.info('generate-tts azureGetAudioPath returned:', audioPath);
+        return audioPath;
+      } catch (err) {
+        console.error('generate-tts azureGetAudioPath error:', err);
+        throw err;
+      }
+    }
+    
+    let voiceFunc = plugin.script || "";
+    try {
+      // log plugin/request context
+      try {
+        console.info('generate-tts invoked', { pluginKey: plugin && plugin.key, region: config.region, voiceName: config.voiceName || config.voice, textLen: (text || '').length });
+      } catch(e) {}
+      // sanitize plugin script string, replace ${config.region} placeholders with actual region
+      let regionToReplace = (config && config.region) || "";
+      if (regionToReplace && typeof regionToReplace === 'string') {
+        if (regionToReplace.indexOf('${') !== -1) {
+          regionToReplace = '';
+        }
+      }
+      let scriptToEval = voiceFunc.replace(/\$\{config\.region\}/g, regionToReplace);
+      // eslint-disable-next-line no-eval
+      eval(scriptToEval);
+    } catch (err) {
+      console.error('Error eval plugin script in generate-tts:', err);
+    }
+    try {
+      console.info('generate-tts executing getAudioPath', plugin && plugin.key, config && config.region, config && config.voiceName);
+    } catch (e) {}
     return global.getAudioPath(text, speed, dirPath, config);
 
+  });
+
+  ipcMain.handle("get-tts-voices", async (event, plugin, config) => {
+    try {
+      if (!config) config = {};
+      config.pluginKey = plugin.key;
+      // ensure tokenKey is passed through from plugin.config
+      if (!config.tokenKey && plugin && plugin.config && plugin.config.tokenKey) {
+        config.tokenKey = plugin.config.tokenKey;
+      }
+      
+      // For azure-tts-custom or official-azure-tts-plugin, use the global azure functions directly
+      if (plugin && (plugin.key === 'azure-tts-custom' || plugin.key === 'official-azure-tts-plugin')) {
+        try {
+          console.info('get-tts-voices using global.azureGetTTSVoices for', plugin.key);
+          return await global.azureGetTTSVoices(config);
+        } catch (err) {
+          console.error('get-tts-voices azureGetTTSVoices error:', err);
+          return [];
+        }
+      }
+      
+      let voiceFunc = plugin.script || "";
+      try {
+        // replace ${config.region} in script with config.region value if provided
+        let regionToReplace = (config && config.region) || "";
+        if (regionToReplace && typeof regionToReplace === 'string') {
+          if (regionToReplace.indexOf('${') !== -1) {
+            regionToReplace = '';
+          }
+        }
+        let scriptToEval = voiceFunc.replace(/\$\{config\.region\}/g, regionToReplace);
+        // eslint-disable-next-line no-eval
+        eval(scriptToEval);
+      } catch (err) {
+        console.error('Error eval plugin script in get-tts-voices:', err);
+      }
+      if (typeof global.getTTSVoice === "function") {
+        return await global.getTTSVoice(config);
+      }
+      return [];
+    } catch (err) {
+      console.error("get-tts-voices error:", err);
+      return [];
+    }
   });
   ipcMain.handle("cloud-upload", async (event, config) => {
     let syncUtil = await getSyncUtil(config, config.isUseCache);
@@ -504,6 +595,297 @@ const createMainWin = () => {
     }
 
   });
+
+  ipcMain.handle("get-plugin-token", async (event, tokenKey) => {
+    try {
+      let encrypted = store.get("encryptedToken");
+      if (!encrypted) return "";
+      const { TokenService } = await import('./src/assets/lib/kookit-extra.min.mjs');
+      let fingerprint = await TokenService.getFingerprint();
+      let decrypted = decrypt(encrypted, fingerprint);
+      if (!(decrypted.startsWith("{") && decrypted.endsWith("}"))) {
+        const { safeStorage } = require("electron")
+        decrypted = safeStorage.decryptString(Buffer.from(encrypted, "base64"));
+        let newEncrypted = encrypt(decrypted, fingerprint);
+        store.set("encryptedToken", newEncrypted);
+      }
+      let tokens = JSON.parse(decrypted || "{}");
+      return tokens[tokenKey] || "";
+    } catch (err) {
+      console.error('get-plugin-token error:', err);
+      return "";
+    }
+  });
+
+  // Expose a helper for plugin scripts running in main process
+  global.getPluginToken = async (tokenKey) => {
+    try {
+      let encrypted = store.get("encryptedToken");
+      if (!encrypted) return "";
+      const { TokenService } = await import('./src/assets/lib/kookit-extra.min.mjs');
+      let fingerprint = await TokenService.getFingerprint();
+      let decrypted = decrypt(encrypted, fingerprint);
+      if (!(decrypted.startsWith("{") && decrypted.endsWith("}"))) {
+        const { safeStorage } = require("electron")
+        decrypted = safeStorage.decryptString(Buffer.from(encrypted, "base64"));
+        let newEncrypted = encrypt(decrypted, fingerprint);
+        store.set("encryptedToken", newEncrypted);
+      }
+      let tokens = JSON.parse(decrypted || "{}");
+      return tokens[tokenKey] || "";
+    } catch (err) {
+      console.error('getPluginToken error:', err);
+      return "";
+    }
+  };
+  // Azure TTS helper functions exposed to plugin scripts
+  global.azureGetTTSVoices = async (config) => {
+    try {
+      let region = (config && config.region) || "eastus";
+      if (typeof region !== "string") region = "eastus";
+      region = region.trim();
+      if (!region || region.indexOf("${") !== -1 || region.indexOf("}") !== -1) {
+        // avoid cases like ${config.region} being passed through
+        region = "eastus";
+      }
+      const tokenKey = (config && config.tokenKey) || null;
+      let apiKey = (config && config.apiKey) || "";
+      if (!apiKey && tokenKey && global.getPluginToken) {
+        apiKey = await global.getPluginToken(tokenKey);
+      }
+      if (!apiKey) return [];
+      const https = require("https");
+      const url = `${region}.tts.speech.microsoft.com`;
+      console.log(`azureGetTTSVoices: region=${region} host=${url}`);
+      const options = {
+        hostname: url,
+        path: "/cognitiveservices/voices/list",
+        method: "GET",
+        headers: {
+          "Ocp-Apim-Subscription-Key": apiKey,
+        },
+      };
+      return await new Promise((resolve, reject) => {
+        const req = https.request(options, (res) => {
+          let data = "";
+          res.on("data", (chunk) => (data += chunk));
+          res.on("end", () => {
+            try {
+              const json = JSON.parse(data);
+              const voices = (json || []).map((v) => ({
+                name: v.ShortName || v.Name || v.voiceName,
+                displayName: v.LocalName || v.DisplayName || v.Name,
+                display: v.LocalName || v.DisplayName || v.Name,
+                locale: v.Locale || v.locale || v.Language,
+                // Preserve original fields for voice matching in azureGetAudioPath
+                ShortName: v.ShortName,
+                Name: v.Name,
+                Locale: v.Locale,
+                LocalName: v.LocalName,
+              }));
+              resolve(voices);
+            } catch (err) {
+              console.error("azureGetTTSVoices parse err", err);
+              resolve([]);
+            }
+          });
+        });
+        req.on("error", (e) => {
+          console.error("azureGetTTSVoices request error:", e);
+          reject(e);
+        });
+        req.end();
+        });
+      } catch (err) {
+      console.error("azureGetTTSVoices error:", err);
+      return [];
+    }
+  };
+
+  global.azureGetAudioPath = async (text, speed, dirPath, config) => {
+    try {
+      let region = (config && config.region) || "eastus";
+      if (typeof region !== "string") region = "eastus";
+      region = region.trim();
+      if (!region || region.indexOf("${") !== -1 || region.indexOf("}") !== -1) {
+        region = "eastus";
+      }
+      const tokenKey = (config && config.tokenKey) || null;
+      const voiceName = (config && (config.voiceName || config.voice)) || "zh-CN-YunxiNeural";
+      let apiKey = (config && config.apiKey) || "";
+      if (!apiKey && tokenKey && global.getPluginToken) {
+        apiKey = await global.getPluginToken(tokenKey);
+      }
+      if (!apiKey) throw new Error("Azure TTS API error: missing apiKey");
+
+      // validate voice is available in target region, try to find suitable voice name and locale
+      let availableVoices = [];
+      let targetVoiceLocale = "zh-CN";
+      let finalVoiceName = voiceName;
+      try {
+        const available = await global.azureGetTTSVoices(config);
+        availableVoices = Array.isArray(available) ? available : [];
+        if (availableVoices.length > 0) {
+          // exact match first
+          let found = availableVoices.find(v => {
+            const candidates = [v.ShortName, v.Name, v.name, v.voiceName].filter(Boolean).map(x => x.toLowerCase());
+            return candidates.includes((voiceName || '').toLowerCase());
+          });
+          // try matching by display name or partial token
+          if (!found) {
+            found = availableVoices.find(v => {
+              const lowerDisplay = ((v.displayName || v.display || v.LocalName || v.Name || v.name || v.voiceName) || '').toLowerCase();
+              if (!lowerDisplay) return false;
+              return (voiceName && lowerDisplay.includes((voiceName || '').toLowerCase()));
+            });
+          }
+          if (!found) {
+            const lastToken = (voiceName || '').split('-').pop();
+            if (lastToken) {
+              found = availableVoices.find(v => ((v.ShortName || v.Name || v.name || v.voiceName) || '').toLowerCase().includes(lastToken.toLowerCase()));
+            }
+          }
+          if (!found) {
+            const availableNames = availableVoices.map(v => v.ShortName || v.Name || v.name || v.voiceName).filter(Boolean).slice(0, 10);
+            throw new Error(`Azure TTS API error: voice ${voiceName || "<empty>"} is not available in region ${region}. Sample available voices: ${availableNames.join(', ')} (total ${availableVoices.length}).`);
+          }
+          // set the final voice name and locale
+          finalVoiceName = (found.ShortName || found.Name || found.name || found.voiceName || finalVoiceName);
+          targetVoiceLocale = (found.Locale || found.locale || found.Language || found.language || 'zh-CN');
+        } else {
+          console.warn('azureGetTTSVoices returned empty list for region', region);
+        }
+      } catch (err) {
+        console.warn('azureGetTTSVoices check failed', err);
+      }
+
+      const https = require("https");
+      const fs = require("fs");
+      const path = require("path");
+      const ttsDir = path.join(dirPath, "tts");
+      if (!fs.existsSync(ttsDir)) {
+        fs.mkdirSync(ttsDir, { recursive: true });
+      }
+
+      // function to escape XML special chars in ssml text
+      const escapeXml = (str) => {
+        if (typeof str !== 'string') return '';
+        return str.replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&apos;');
+      };
+
+      // speed here is passed from TTSUtil as a percentage offset: (speed-1)*100
+      // e.g., 0 -> normal (0%), 20 -> faster (20%)
+      const rate = `${Math.round(speed || 0)}%`;
+
+      const escapedText = escapeXml(text);
+      const options = {
+        hostname: `${region}.tts.speech.microsoft.com`,
+        path: "/cognitiveservices/v1",
+        method: "POST",
+        headers: {
+          "Content-Type": "application/ssml+xml",
+          "X-Microsoft-OutputFormat": "audio-16khz-32kbitrate-mono-mp3",
+          "Ocp-Apim-Subscription-Key": apiKey,
+          "User-Agent": "Koodo-Reader",
+        },
+      };
+      // Debug log: region, voiceName, and SSML snippet (truncated)
+      try {
+        console.info(`azureGetAudioPath request: region=${region}, requestedVoice=${voiceName}, usingVoice=${finalVoiceName}, sampleText=${escapedText.slice(0, 128)}`);
+        console.debug('azureGetAudioPath request headers:', options.headers);
+      } catch (e) {
+        console.error('azureGetAudioPath logging failed', e);
+      }
+      const filename = `azure-tts-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.mp3`;
+      const filepath = require("path").join(ttsDir, filename);
+
+      // helper to perform a TTS HTTP request with a given voice and return the filepath
+      const doTTSRequest = (voiceToUse) => {
+        return new Promise((resolve, reject) => {
+          const ssmlForVoice = `<speak version=\"1.0\" xml:lang=\"${targetVoiceLocale || 'zh-CN'}\"><voice name=\"${voiceToUse}\"><prosody rate=\"${rate}\">${escapedText}</prosody></voice></speak>`;
+          console.info('azureGetAudioPath SSML:', ssmlForVoice);
+          const req = https.request(options, (res) => {
+            if (res.statusCode !== 200) {
+              // For error responses, collect data as string
+              let errorData = "";
+              res.on("data", (d) => (errorData += d));
+              res.on("end", () => {
+                try {
+                  console.debug('azureGetAudioPath raw response body:', errorData);
+                  const parsed = errorData ? JSON.parse(errorData) : errorData;
+                  const errMsg = (parsed && parsed.error && parsed.error.message) ? parsed.error.message : (errorData || `Status ${res.statusCode}`);
+                  console.error("Azure TTS error:", res.statusCode, errMsg);
+                  reject({ status: res.statusCode, message: errMsg, raw: errorData });
+                } catch (parseErr) {
+                  console.error("azureGetAudioPath parse err", parseErr, errorData);
+                  reject({ status: res.statusCode, message: errorData || `Status ${res.statusCode}`, raw: errorData });
+                }
+              });
+              return;
+            }
+            // For success, pipe binary audio data directly to file
+            console.info('azureGetAudioPath response status:', res.statusCode, 'writing to:', filepath);
+            const fs = require("fs");
+            const fileStream = fs.createWriteStream(filepath, { flags: "w" });
+            res.pipe(fileStream);
+            fileStream.on("finish", () => {
+              fileStream.close();
+              // Check file size
+              try {
+                const stats = fs.statSync(filepath);
+                console.info('azureGetAudioPath file written successfully, size:', stats.size, 'bytes, path:', filepath);
+              } catch (e) {
+                console.error('azureGetAudioPath stat error:', e);
+              }
+              resolve(filepath);
+            });
+            fileStream.on("error", (err) => {
+              console.error('azureGetAudioPath fileStream error:', err);
+              fs.unlink(filepath, () => {});
+              reject({ status: 0, message: String(err) });
+            });
+          });
+          req.on("error", (err) => {
+            console.error("azureGetAudioPath request error:", err);
+            reject({ status: 0, message: String(err) });
+          });
+          try { req.write(ssmlForVoice); } catch(e) { console.error('write ssml fail', e); }
+          req.end();
+        });
+      };
+
+      // we will try the finalVoiceName first; on a 400 we may retry with a fallback voice
+      let triedFallback = false;
+      const fallbackVoice = (availableVoices && availableVoices.length > 0) ? (availableVoices[0].ShortName || availableVoices[0].Name || availableVoices[0].name || availableVoices[0].voiceName) : null;
+      try {
+        // debug log
+        console.info(`azureGetAudioPath using voice ${finalVoiceName}, locale ${targetVoiceLocale}`);
+        let result = await doTTSRequest(finalVoiceName);
+        return result;
+      } catch (errInfo) {
+        if (errInfo && errInfo.status === 400 && !triedFallback && fallbackVoice && fallbackVoice !== finalVoiceName) {
+          triedFallback = true;
+          console.warn('azureGetAudioPath first attempt 400; trying fallback voice', fallbackVoice);
+          try {
+            let fallbackResult = await doTTSRequest(fallbackVoice);
+            return fallbackResult;
+          } catch (errFallback) {
+            // fall through to original error handling
+            errInfo = errFallback || errInfo;
+          }
+        }
+        // rethrow to outer handler
+        throw new Error(`Azure TTS API error: ${errInfo && errInfo.status ? errInfo.status : 'unknown'} ${errInfo && errInfo.message ? errInfo.message : ''}`);
+      }
+    } catch (err) {
+      console.error("azureGetAudioPath error:", err);
+      throw err;
+    }
+  };
   ipcMain.handle("get-mac", async (event, config) => {
     const { machineIdSync } = require('node-machine-id');
     return machineIdSync();

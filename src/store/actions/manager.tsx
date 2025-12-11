@@ -179,6 +179,31 @@ export function handleFetchPlugins() {
               ""
             );
             pluginList.push(sumPlugin);
+            // Add official Azure TTS voice plugin (desktop only recommended) if not already present
+            let azurePlugin = new PluginModel(
+              "official-azure-tts-plugin",
+              "voice",
+              "Official Azure TTS",
+              "speaker",
+              "1.0.0",
+              "",
+              { region: "eastus", tokenKey: "" },
+              [],
+              [],
+              "",
+              ""
+            );
+            // Script is a minimal wrapper delegating heavy lifting to main process
+            azurePlugin.script = `global.getTTSVoice = async function(config) { return await global.azureGetTTSVoices(config); }; global.getAudioPath = async function(text, speed, dirPath, config) { return await global.azureGetAudioPath(text, speed, dirPath, config); };`;
+            if (!pluginList.find((p) => p.key === azurePlugin.key)) {
+              pluginList.push(azurePlugin);
+            } else {
+              // Ensure that if the plugin exists in DB but doesn't include script, we set the default wrapper
+              let existing = pluginList.find((p) => p.key === azurePlugin.key);
+              if (existing && !existing.script) {
+                existing.script = azurePlugin.script;
+              }
+            }
             dispatch(handlePlugins(pluginList));
           } else {
             dispatch(handlePlugins(pluginList));

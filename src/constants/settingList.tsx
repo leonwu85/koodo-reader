@@ -134,6 +134,12 @@ export const readingSettingList = [
   },
   {
     isElectron: true,
+    title: "Filter special characters in TTS",
+    desc: "Skip special symbols and emojis when reading aloud, punctuation marks are preserved",
+    propName: "isFilterTTSSymbols",
+  },
+  {
+    isElectron: true,
     title: "Merge reader into Word",
     desc: "Get rid of window frame, make reader hide into Word or any text editor, and can't be detected. You need to set up the reader's position, size and style first.",
     propName: "isMergeWord",
