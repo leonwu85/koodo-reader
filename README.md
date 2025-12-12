@@ -6,8 +6,6 @@
 
 ## Azure TTS 使用方法
 
-Koodo Reader 现已支持 Azure TTS（文本转语音）功能，提供高质量的语音合成服务。
-
 ### 配置步骤
 
 1. **获取 Azure TTS API 密钥**
